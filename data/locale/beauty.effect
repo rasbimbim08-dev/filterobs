@@ -1,0 +1,148 @@
+// Beauty Camera Filter - effect (denoise + beauty + background blur)
+uniform float4x4 ViewProj;
+uniform texture2d image;
+uniform texture2d bg_image;
+
+uniform float2 px;        // ukuran 1 texel
+uniform float2 aspect;    // (w/h, 1)
+uniform float denoise;    // 0..1
+uniform float beauty;     // 0..1
+uniform float bright;     // 0..1
+uniform float warm;       // 0..1
+uniform float sharpen;    // 0..1
+uniform float blur_px;    // radius blur background (pixel)
+uniform float mode;       // 0=tanpa blur, 1=oval, 2=capture background
+uniform float4 oval;      // x,y (pusat uv), rx, ry
+uniform float feather;    // 0..1
+uniform float bg_thresh;  // ambang selisih
+uniform float bg_ok;      // 1 jika background sudah diambil
+
+sampler_state tex_sampler {
+	Filter   = Linear;
+	AddressU = Clamp;
+	AddressV = Clamp;
+};
+
+struct VertInOut {
+	float4 pos : POSITION;
+	float2 uv  : TEXCOORD0;
+};
+
+VertInOut VSDefault(VertInOut vert_in)
+{
+	VertInOut vert_out;
+	vert_out.pos = mul(float4(vert_in.pos.xyz, 1.0), ViewProj);
+	vert_out.uv  = vert_in.uv;
+	return vert_out;
+}
+
+float skinAmount(float3 c)
+{
+	float y  = dot(c, float3(0.299, 0.587, 0.114));
+	float cr = (c.r - y) * 0.713 + 0.5;
+	float cb = (c.b - y) * 0.564 + 0.5;
+	float a = smoothstep(0.50, 0.54, cr) * (1.0 - smoothstep(0.66, 0.70, cr));
+	float b = smoothstep(0.28, 0.32, cb) * (1.0 - smoothstep(0.48, 0.52, cb));
+	return a * b;
+}
+
+float personMask(float2 uv)
+{
+	if (mode < 0.5)
+		return 1.0;
+
+	if (mode < 1.5) {
+		float2 d = (uv - oval.xy) / oval.zw;
+		float r = length(d);
+		return 1.0 - smoothstep(1.0 - feather, 1.0 + 0.001, r);
+	}
+
+	// mode 2: selisih terhadap background yang sudah diambil
+	if (bg_ok < 0.5)
+		return 1.0;
+	float acc = 0.0;
+	[unroll] for (int j = -2; j <= 2; j++) {
+		[unroll] for (int i = -2; i <= 2; i++) {
+			float2 o = float2(i, j) * px * 3.0;
+			float3 a = image.Sample(tex_sampler, uv + o).rgb;
+			float3 b = bg_image.Sample(tex_sampler, uv + o).rgb;
+			acc += length(a - b);
+		}
+	}
+	acc /= 25.0;
+	return smoothstep(bg_thresh, bg_thresh + 0.06 + feather * 0.1, acc);
+}
+
+float4 PSMain(VertInOut v_in) : TARGET
+{
+	float3 center = image.Sample(tex_sampler, v_in.uv).rgb;
+
+	float sr1 = lerp(0.03, 0.10, denoise);
+	float sr2 = 0.14;
+	float spread = 1.0 + 1.5 * beauty;
+
+	float3 acc1 = float3(0.0, 0.0, 0.0);
+	float  w1   = 0.0;
+	float3 acc2 = float3(0.0, 0.0, 0.0);
+	float  w2   = 0.0;
+
+	[unroll] for (int j = -3; j <= 3; j++) {
+		[unroll] for (int i = -3; i <= 3; i++) {
+			float2 off = float2(i, j);
+			float3 s = image.Sample(tex_sampler, v_in.uv + off * px * spread).rgb;
+			float3 df = s - center;
+			float dd = dot(df, df);
+			float ws = exp(-dot(off, off) / 8.0);
+			float a = ws * exp(-dd / (2.0 * sr1 * sr1));
+			float b = ws * exp(-dd / (2.0 * sr2 * sr2));
+			acc1 += s * a; w1 += a;
+			acc2 += s * b; w2 += b;
+		}
+	}
+
+	float3 den    = acc1 / max(w1, 0.0001);
+	float3 smooth = acc2 / max(w2, 0.0001);
+
+	// 1) denoise
+	float3 base = lerp(center, den, denoise);
+
+	float person = personMask(v_in.uv);
+
+	// 2) beauty: hanya kulit di area orang, sisakan tekstur
+	float skin = skinAmount(base) * person;
+	float3 beautyc = smooth + (base - smooth) * 0.22;
+	float3 o = lerp(base, beautyc, beauty * skin);
+
+	// 3) tajam
+	o += (o - den) * sharpen * 0.8;
+
+	// 4) cerah + hangat
+	o = o * (1.0 + 0.12 * bright) + 0.05 * bright;
+	o.r *= 1.0 + 0.08 * warm;
+	o.b *= 1.0 - 0.06 * warm;
+
+	// 5) blur background (disc blur 24 tap)
+	if (mode > 0.5 && blur_px > 0.5) {
+		float3 bg = float3(0.0, 0.0, 0.0);
+		[unroll] for (int k = 0; k < 24; k++) {
+			float fk = (float)k + 0.5;
+			float r = sqrt(fk / 24.0) * blur_px;
+			float a = fk * 2.39996323;
+			float2 off = float2(cos(a), sin(a)) * r * px;
+			bg += image.Sample(tex_sampler, v_in.uv + off).rgb;
+		}
+		bg /= 24.0;
+		o = lerp(bg, o, person);
+	}
+
+	return float4(saturate(o), 1.0);
+}
+
+technique Draw
+{
+	pass
+	{
+		vertex_shader = VSDefault(vert_in);
+		pixel_shader  = PSMain(vert_in);
+	}
+}
